@@ -1,4 +1,8 @@
-// Tenant floors can raise the review class of an action, never lower its baseline.
+// Pure rules for tenant review floors. Nothing calls this module yet.
+// Stored settings pair an enabled flag with a floors object keyed by action type,
+// e.g. { enabled: true, floors: { send_quote: 'sensitive' } }.
+// Tenants can only raise the classifier's baseline. This preserves its "rules
+// can only escalate" guarantee even when a tenant chooses a weaker floor.
 import type { ReviewClass } from './review-class.js';
 
 export const MAX_PROTECTION_FLOORS = 100;
@@ -57,7 +61,8 @@ const LEVELS: readonly ReviewClass[] = ['routine', 'standard', 'sensitive', 'res
 export function protectionRank(level: ReviewClass): 0 | 1 | 2 | 3 {
   const rank = LEVELS.indexOf(level);
   if (rank === 0 || rank === 1 || rank === 2 || rank === 3) return rank;
-  throw new TypeError('Unknown protection level');
+  const detail = typeof level === 'string' ? JSON.stringify(level) : typeof level;
+  throw new TypeError(`Unknown protection level: ${detail}`);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -65,6 +70,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function parseProtectionSettings(value: unknown): ParsedProtectionSettings {
+  // Check order matters because the operator sees the first refusal's reason and field.
   if (!isObject(value)) return { ok: false, reason: 'not-an-object', field: '' };
 
   const keys = Object.keys(value).sort();
@@ -88,6 +94,7 @@ export function parseProtectionSettings(value: unknown): ParsedProtectionSetting
     return { ok: false, reason: 'too-many-floors', field: 'floors' };
   }
 
+  // Maps keep caller strings such as "constructor" distinct from inherited object members.
   const levels = new Map(Object.entries(raw));
   const floors: ProtectionFloor[] = [];
   for (const actionType of actions.sort()) {
