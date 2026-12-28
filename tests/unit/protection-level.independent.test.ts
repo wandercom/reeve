@@ -3,6 +3,11 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_PROTECTION_FLOORS,
   type ParsedProtectionSettings,
+  type ProtectionFloor,
+  type ProtectionRefusal,
+  type ProtectionSettings,
+  compareProtectionSettings,
+  effectiveProtection,
   parseProtectionSettings,
   protectionRank,
 } from '../../src/domain/protection-level.js';
@@ -14,8 +19,8 @@ import type { ReviewClass } from '../../src/domain/review-class.js';
 
 const LEVELS: readonly ReviewClass[] = ['routine', 'standard', 'sensitive', 'restricted'];
 
-function refusal(reason: string, field: string): ParsedProtectionSettings {
-  return { ok: false, reason, field } as ParsedProtectionSettings;
+function refusal(reason: ProtectionRefusal, field: string): ParsedProtectionSettings {
+  return { ok: false, reason, field };
 }
 
 function withFloors(floors: unknown, enabled: unknown = true): unknown {
@@ -737,6 +742,639 @@ describe('parseProtectionSettings: never throws and agrees with a reference mode
         },
       ),
       { seed: SEED, numRuns: 500 },
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// effectiveProtection and compareProtectionSettings.
+// Settings handed to these functions are always values parseProtectionSettings would accept
+// (ruling 10). The oracle for "ranks above" is the position in LEVELS, not protectionRank.
+// ---------------------------------------------------------------------------------------------
+
+function pos(level: ReviewClass): number {
+  return LEVELS.indexOf(level);
+}
+
+function floor(actionType: string, level: ReviewClass): ProtectionFloor {
+  return { actionType, level };
+}
+
+function on(...floors: ProtectionFloor[]): ProtectionSettings {
+  return { enabled: true, floors };
+}
+
+function off(...floors: ProtectionFloor[]): ProtectionSettings {
+  return { enabled: false, floors };
+}
+
+function effective(
+  actionType: string,
+  baseline: ReviewClass,
+  settings: ProtectionSettings | null,
+): ReturnType<typeof effectiveProtection> {
+  return effectiveProtection({ actionType, baseline, settings });
+}
+
+describe('effectiveProtection', () => {
+  it("returns the task's own acceptance example, byte for byte", () => {
+    const result = effectiveProtection({
+      actionType: 'send_quote',
+      baseline: 'standard',
+      settings: { enabled: true, floors: [{ actionType: 'send_quote', level: 'sensitive' }] },
+    });
+    expect(JSON.stringify(result)).toBe(
+      '{"actionType":"send_quote","baseline":"standard","floor":"sensitive","level":"sensitive","source":"tenant-floor"}',
+    );
+  });
+
+  it('prints its fields in the order actionType, baseline, floor, level, source, with and without a floor', () => {
+    expect(Object.keys(effective('a_x', 'routine', on(floor('a_x', 'restricted'))))).toEqual([
+      'actionType',
+      'baseline',
+      'floor',
+      'level',
+      'source',
+    ]);
+    expect(JSON.stringify(effective('a_x', 'sensitive', null))).toBe(
+      '{"actionType":"a_x","baseline":"sensitive","floor":null,"level":"sensitive","source":"baseline"}',
+    );
+  });
+
+  it('for every baseline and floor: a higher floor wins, anything else leaves the baseline, floor is always reported', () => {
+    // Oracle: the floor wins exactly when its position in LEVELS is strictly greater.
+    for (const baseline of LEVELS) {
+      for (const level of LEVELS) {
+        const wins = pos(level) > pos(baseline);
+        expect(
+          effective('send_quote', baseline, on(floor('send_quote', level))),
+          `${baseline}/${level}`,
+        ).toStrictEqual({
+          actionType: 'send_quote',
+          baseline,
+          floor: level,
+          level: wins ? level : baseline,
+          source: wins ? 'tenant-floor' : 'baseline',
+        });
+      }
+    }
+  });
+
+  it('a floor below the baseline is reported but never lowers the level (ruling 7: routine on standard)', () => {
+    expect(effective('a_x', 'standard', on(floor('a_x', 'routine')))).toStrictEqual({
+      actionType: 'a_x',
+      baseline: 'standard',
+      floor: 'routine',
+      level: 'standard',
+      source: 'baseline',
+    });
+    expect(effective('a_x', 'restricted', on(floor('a_x', 'sensitive'))).level).toBe('restricted');
+  });
+
+  it('a floor equal to the baseline has source baseline (comparing with >= turns it red)', () => {
+    for (const level of LEVELS) {
+      const result = effective('a_x', level, on(floor('a_x', level)));
+      expect(result.source, level).toBe('baseline');
+      expect(result.level).toBe(level);
+      expect(result.floor).toBe(level);
+    }
+  });
+
+  it('with the action type repeated the highest level counts, whatever the order of the entries', () => {
+    const orders: ProtectionFloor[][] = [
+      [floor('a_x', 'restricted'), floor('a_x', 'standard'), floor('a_x', 'routine')],
+      [floor('a_x', 'routine'), floor('a_x', 'standard'), floor('a_x', 'restricted')],
+      [floor('a_x', 'standard'), floor('a_x', 'restricted'), floor('a_x', 'sensitive')],
+      [floor('a_x', 'sensitive'), floor('a_x', 'sensitive'), floor('a_x', 'standard')],
+    ];
+    const expected: ReviewClass[] = ['restricted', 'restricted', 'restricted', 'sensitive'];
+    orders.forEach((floors, index) => {
+      const result = effective('a_x', 'routine', on(...floors));
+      expect(result.floor, `case ${index}`).toBe(expected[index]);
+      expect(result.level).toBe(expected[index]);
+      expect(result.source).toBe('tenant-floor');
+    });
+  });
+
+  it('finds its own floor among floors for other action types, first, middle and last', () => {
+    const others = [floor('a_other', 'restricted'), floor('z_other', 'routine')];
+    const placements: ProtectionSettings[] = [
+      on(floor('send_quote', 'sensitive'), ...others),
+      on(
+        others[0] as ProtectionFloor,
+        floor('send_quote', 'sensitive'),
+        others[1] as ProtectionFloor,
+      ),
+      on(...others, floor('send_quote', 'sensitive')),
+    ];
+    for (const settings of placements) {
+      expect(effective('send_quote', 'routine', settings)).toStrictEqual({
+        actionType: 'send_quote',
+        baseline: 'routine',
+        floor: 'sensitive',
+        level: 'sensitive',
+        source: 'tenant-floor',
+      });
+    }
+  });
+
+  it('applies a floor to its exact action type only: prefix, extension, case, padding and wildcards get none', () => {
+    const settings = on(floor('send_quote', 'restricted'), floor('send', 'restricted'));
+    for (const other of [
+      'send_quot',
+      'send_quote_2',
+      'send_quote/x',
+      'Send_Quote',
+      'SEND_QUOTE',
+      'send_quote ',
+      ' send_quote',
+      'send_quote\n',
+      'send_*',
+      'send_quote*',
+      '*',
+      '',
+      'send-quote',
+      'sen',
+    ]) {
+      expect(effective(other, 'standard', settings), JSON.stringify(other)).toStrictEqual({
+        actionType: other,
+        baseline: 'standard',
+        floor: null,
+        level: 'standard',
+        source: 'baseline',
+      });
+    }
+    // The same settings still apply to their own action types.
+    expect(effective('send', 'routine', settings).level).toBe('restricted');
+  });
+
+  it('applies no floor from settings that are null, not enabled, or enabled with no floors', () => {
+    const loud = [floor('a_x', 'restricted'), floor('b_y', 'sensitive')];
+    for (const settings of [null, off(...loud), off(), on()]) {
+      expect(effective('a_x', 'routine', settings)).toStrictEqual({
+        actionType: 'a_x',
+        baseline: 'routine',
+        floor: null,
+        level: 'routine',
+        source: 'baseline',
+      });
+    }
+    expect(effective('a_x', 'routine', on(...loud)).level).toBe('restricted');
+  });
+
+  it('gives no floor to the names every object inherits, and echoes them as ordinary action types', () => {
+    const settings = on(floor('a_x', 'restricted'), floor('z_y', 'sensitive'));
+    for (const name of [
+      'constructor',
+      'toString',
+      '__proto__',
+      'hasOwnProperty',
+      'valueOf',
+      'isPrototypeOf',
+    ]) {
+      expect(effective(name, 'standard', settings), name).toStrictEqual({
+        actionType: name,
+        baseline: 'standard',
+        floor: null,
+        level: 'standard',
+        source: 'baseline',
+      });
+    }
+    expect(effective('constructor', 'standard', null).floor).toBeNull();
+    expect(effective('constructor', 'standard', on()).floor).toBeNull();
+  });
+
+  it('a valid floor named constructor applies to constructor and to no other inherited name', () => {
+    const settings = on(floor('constructor', 'restricted'));
+    expect(effective('constructor', 'routine', settings).level).toBe('restricted');
+    expect(effective('toString', 'routine', settings).floor).toBeNull();
+    expect(effective('__proto__', 'routine', settings).floor).toBeNull();
+  });
+
+  it('throws TypeError for a baseline that is not one of the four levels, on every path', () => {
+    const settingsList: (ProtectionSettings | null)[] = [
+      null,
+      off(floor('a_x', 'restricted')),
+      on(),
+      on(floor('b_y', 'sensitive')),
+      on(floor('a_x', 'restricted')),
+    ];
+    for (const bad of [
+      'Standard',
+      'ROUTINE',
+      '',
+      ' standard',
+      'critical',
+      'constructor',
+      'toString',
+      '__proto__',
+      'hasOwnProperty',
+      undefined,
+      null,
+      0,
+      1,
+      true,
+      {},
+      ['standard'],
+      new String('standard'),
+    ]) {
+      for (const settings of settingsList) {
+        expect(
+          () =>
+            effectiveProtection({
+              actionType: 'a_x',
+              baseline: bad as unknown as ReviewClass,
+              settings,
+            }),
+          `${String(bad)} / ${JSON.stringify(settings)}`,
+        ).toThrow(TypeError);
+      }
+    }
+  });
+
+  it('never gives a level below the baseline and agrees with a reference reading, for generated settings', () => {
+    const types = ['a_x', 'b_y', 'a10', 'a9', 'constructor', 'reeve.tcpa/send_campaign'];
+    const floors = fc.array(
+      fc.record({ actionType: fc.constantFrom(...types), level: fc.constantFrom(...LEVELS) }),
+      { maxLength: 8 },
+    );
+    const settings = fc.oneof(fc.constant(null), fc.record({ enabled: fc.boolean(), floors }));
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...types, 'other_type', 'toString'),
+        fc.constantFrom(...LEVELS),
+        settings,
+        (actionType, baseline, given) => {
+          const result = effectiveProtection({ actionType, baseline, settings: given });
+          // Reference: the highest in-force level of this exact action type, or none.
+          const mine =
+            given === null || !given.enabled
+              ? []
+              : given.floors.filter((f) => f.actionType === actionType).map((f) => pos(f.level));
+          const expectedFloor = mine.length === 0 ? null : LEVELS[Math.max(...mine)];
+          expect(result.floor).toBe(expectedFloor);
+          expect(pos(result.level)).toBeGreaterThanOrEqual(pos(baseline));
+          const wins =
+            expectedFloor !== null &&
+            expectedFloor !== undefined &&
+            pos(expectedFloor) > pos(baseline);
+          expect(result.level).toBe(wins ? expectedFloor : baseline);
+          expect(result.source).toBe(wins ? 'tenant-floor' : 'baseline');
+          expect(result.actionType).toBe(actionType);
+          expect(result.baseline).toBe(baseline);
+        },
+      ),
+      { seed: 20261228, numRuns: 1500 },
+    );
+  });
+
+  it('gives the same answer every time and leaves deep-frozen arguments alone, whatever was called between', () => {
+    const args = deepFreeze({
+      actionType: 'a_x',
+      baseline: 'standard' as ReviewClass,
+      settings: on(floor('b_y', 'restricted'), floor('a_x', 'sensitive'), floor('a_x', 'routine')),
+    });
+    const before = JSON.stringify(args);
+    const first = effectiveProtection(args);
+    effective('b_y', 'routine', on(floor('b_y', 'restricted')));
+    effective('a_x', 'routine', null);
+    expect(() => effective('a_x', 'bogus' as unknown as ReviewClass, null)).toThrow(TypeError);
+    const second = effectiveProtection(args);
+    expect(second).toStrictEqual(first);
+    expect(first.level).toBe('sensitive');
+    expect(JSON.stringify(args)).toBe(before);
+  });
+});
+
+describe('compareProtectionSettings: one example per kind', () => {
+  it('added: in force after and not before, from null to the new level, does not weaken', () => {
+    expect(compareProtectionSettings(on(), on(floor('a_x', 'sensitive')))).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: null, to: 'sensitive', kind: 'added' }],
+      weakens: false,
+    });
+    expect(
+      compareProtectionSettings(
+        on(floor('b_y', 'standard')),
+        on(floor('a_x', 'restricted'), floor('b_y', 'standard')),
+      ),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: null, to: 'restricted', kind: 'added' }],
+      weakens: false,
+    });
+  });
+
+  it('removed: in force before and not after, from the old level to null, weakens', () => {
+    expect(compareProtectionSettings(on(floor('a_x', 'sensitive')), on())).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'sensitive', to: null, kind: 'removed' }],
+      weakens: true,
+    });
+  });
+
+  it('raised: on both sides with a higher new level, does not weaken', () => {
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'standard')), on(floor('a_x', 'restricted'))),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'standard', to: 'restricted', kind: 'raised' }],
+      weakens: false,
+    });
+  });
+
+  it('lowered: on both sides with a lower new level, weakens', () => {
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'restricted')), on(floor('a_x', 'standard'))),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'restricted', to: 'standard', kind: 'lowered' }],
+      weakens: true,
+    });
+  });
+
+  it('the same level on both sides gives no entry and weakens false, also for empty changes', () => {
+    const same = on(floor('a_x', 'sensitive'), floor('b_y', 'routine'));
+    expect(compareProtectionSettings(same, same)).toStrictEqual({ changes: [], weakens: false });
+    expect(compareProtectionSettings(null, null)).toStrictEqual({ changes: [], weakens: false });
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'sensitive')), on(floor('a_x', 'sensitive'))),
+    ).toStrictEqual({ changes: [], weakens: false });
+  });
+
+  it('weakens is true when one entry weakens among others that raise or add', () => {
+    const result = compareProtectionSettings(
+      on(floor('a_x', 'standard'), floor('b_y', 'restricted')),
+      on(floor('a_x', 'sensitive'), floor('b_y', 'sensitive'), floor('c_z', 'standard')),
+    );
+    expect(result.changes.map((c) => c.kind)).toEqual(['raised', 'lowered', 'added']);
+    expect(result.weakens).toBe(true);
+  });
+});
+
+describe('compareProtectionSettings: floors in force', () => {
+  it('turning settings off removes every floor they had: one removed per action type, weakens', () => {
+    const result = compareProtectionSettings(
+      on(floor('b_y', 'restricted'), floor('a_x', 'standard')),
+      off(floor('b_y', 'restricted'), floor('a_x', 'standard')),
+    );
+    expect(result).toStrictEqual({
+      changes: [
+        { actionType: 'a_x', from: 'standard', to: null, kind: 'removed' },
+        { actionType: 'b_y', from: 'restricted', to: null, kind: 'removed' },
+      ],
+      weakens: true,
+    });
+    // Turning them off by replacing them with null is the same.
+    expect(compareProtectionSettings(on(floor('a_x', 'standard')), null).weakens).toBe(true);
+  });
+
+  it('turning settings on adds every floor they have, and does not weaken', () => {
+    for (const before of [null, off(floor('a_x', 'restricted'), floor('b_y', 'standard'))]) {
+      expect(
+        compareProtectionSettings(before, on(floor('b_y', 'standard'), floor('a_x', 'restricted'))),
+      ).toStrictEqual({
+        changes: [
+          { actionType: 'a_x', from: null, to: 'restricted', kind: 'added' },
+          { actionType: 'b_y', from: null, to: 'standard', kind: 'added' },
+        ],
+        weakens: false,
+      });
+    }
+  });
+
+  it('null, disabled settings and enabled settings with no floors are all the same: nothing in force', () => {
+    const nothing: (ProtectionSettings | null)[] = [
+      null,
+      off(),
+      on(),
+      off(floor('a_x', 'restricted'), floor('b_y', 'sensitive')),
+    ];
+    for (const before of nothing) {
+      for (const after of nothing) {
+        expect(compareProtectionSettings(before, after)).toStrictEqual({
+          changes: [],
+          weakens: false,
+        });
+      }
+    }
+  });
+
+  it('a routine floor is in force: adding it is added, removing it is removed and weakens', () => {
+    expect(compareProtectionSettings(on(), on(floor('a_x', 'routine')))).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: null, to: 'routine', kind: 'added' }],
+      weakens: false,
+    });
+    expect(compareProtectionSettings(on(floor('a_x', 'routine')), on())).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'routine', to: null, kind: 'removed' }],
+      weakens: true,
+    });
+    expect(compareProtectionSettings(on(floor('a_x', 'routine')), null).weakens).toBe(true);
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'routine')), off(floor('a_x', 'routine'))),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'routine', to: null, kind: 'removed' }],
+      weakens: true,
+    });
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'standard')), on(floor('a_x', 'routine'))),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'standard', to: 'routine', kind: 'lowered' }],
+      weakens: true,
+    });
+  });
+
+  it('with an action type repeated, the highest level on each side is the one compared', () => {
+    // before: restricted (highest of three); after: sensitive.
+    expect(
+      compareProtectionSettings(
+        on(floor('a_x', 'standard'), floor('a_x', 'restricted'), floor('a_x', 'routine')),
+        on(floor('a_x', 'sensitive')),
+      ),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'restricted', to: 'sensitive', kind: 'lowered' }],
+      weakens: true,
+    });
+    // The lower duplicate vanishing changes nothing; the highest is still there.
+    expect(
+      compareProtectionSettings(
+        on(floor('a_x', 'routine'), floor('a_x', 'sensitive')),
+        on(floor('a_x', 'sensitive')),
+      ),
+    ).toStrictEqual({ changes: [], weakens: false });
+    // after: highest is restricted, so raised even though a lower entry comes later.
+    expect(
+      compareProtectionSettings(
+        on(floor('a_x', 'sensitive')),
+        on(floor('a_x', 'restricted'), floor('a_x', 'standard')),
+      ),
+    ).toStrictEqual({
+      changes: [{ actionType: 'a_x', from: 'sensitive', to: 'restricted', kind: 'raised' }],
+      weakens: false,
+    });
+  });
+
+  it('changes are sorted by code unit, whatever the order of the floors or of the sides', () => {
+    const names = ['b_y', 'a10', 'a9', 'a_b', 'a-b', 'a', 'a/b', 'a.b'];
+    const expected = [...names].sort();
+    const added = on(...names.map((name) => floor(name, 'sensitive')));
+    const reversed = on(...[...names].reverse().map((name) => floor(name, 'sensitive')));
+    for (const after of [added, reversed]) {
+      expect(compareProtectionSettings(null, after).changes.map((c) => c.actionType)).toEqual(
+        expected,
+      );
+    }
+    expect(compareProtectionSettings(added, null).changes.map((c) => c.actionType)).toEqual(
+      expected,
+    );
+    // Added, raised and removed mixed: still one ascending list.
+    const mixed = compareProtectionSettings(
+      on(floor('z_gone', 'standard'), floor('m_up', 'standard')),
+      on(floor('a_new', 'standard'), floor('m_up', 'sensitive')),
+    );
+    expect(mixed.changes.map((c) => `${c.actionType}:${c.kind}`)).toEqual([
+      'a_new:added',
+      'm_up:raised',
+      'z_gone:removed',
+    ]);
+  });
+
+  it('reports only action types that differ: no phantom entry for names every object inherits', () => {
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'standard')), on(floor('a_x', 'restricted')))
+        .changes,
+    ).toHaveLength(1);
+    expect(
+      compareProtectionSettings(on(floor('a_x', 'standard')), on(floor('a_x', 'standard'))),
+    ).toStrictEqual({
+      changes: [],
+      weakens: false,
+    });
+    expect(compareProtectionSettings(null, on(floor('constructor', 'restricted')))).toStrictEqual({
+      changes: [{ actionType: 'constructor', from: null, to: 'restricted', kind: 'added' }],
+      weakens: false,
+    });
+    expect(compareProtectionSettings(on(floor('constructor', 'restricted')), null)).toStrictEqual({
+      changes: [{ actionType: 'constructor', from: 'restricted', to: null, kind: 'removed' }],
+      weakens: true,
+    });
+  });
+
+  it('gives the same answer every time and leaves deep-frozen arguments alone', () => {
+    const before = deepFreeze(on(floor('b_y', 'restricted'), floor('a_x', 'standard')));
+    const after = deepFreeze(on(floor('a_x', 'sensitive')));
+    const snapshot = JSON.stringify([before, after]);
+    const first = compareProtectionSettings(before, after);
+    compareProtectionSettings(null, before);
+    compareProtectionSettings(after, null);
+    const second = compareProtectionSettings(before, after);
+    expect(second).toStrictEqual(first);
+    expect(first.changes.map((c) => c.kind)).toEqual(['raised', 'removed']);
+    expect(JSON.stringify([before, after])).toBe(snapshot);
+  });
+});
+
+describe('compareProtectionSettings: laws over generated settings', () => {
+  const types = ['a', 'b_y', 'a10', 'a9', 'constructor', 'reeve.tcpa/send_campaign'];
+  const settingsArb = fc.oneof(
+    fc.constant<ProtectionSettings | null>(null),
+    fc.record({
+      enabled: fc.boolean(),
+      floors: fc.array(
+        fc.record({ actionType: fc.constantFrom(...types), level: fc.constantFrom(...LEVELS) }),
+        { maxLength: 7 },
+      ),
+    }),
+  );
+  const SEED = 20261228;
+
+  function inForceRef(settings: ProtectionSettings | null): Map<string, number> {
+    const map = new Map<string, number>();
+    if (settings === null || !settings.enabled) return map;
+    for (const f of settings.floors) {
+      map.set(f.actionType, Math.max(map.get(f.actionType) ?? -1, pos(f.level)));
+    }
+    return map;
+  }
+
+  // Slow reference reading of the task's table.
+  function reference(before: ProtectionSettings | null, after: ProtectionSettings | null) {
+    const b = inForceRef(before);
+    const a = inForceRef(after);
+    const names = [...new Set([...b.keys(), ...a.keys()])].sort();
+    const changes: unknown[] = [];
+    for (const name of names) {
+      const from = b.get(name);
+      const to = a.get(name);
+      if (from === to) continue;
+      const kind =
+        from === undefined
+          ? 'added'
+          : to === undefined
+            ? 'removed'
+            : (to as number) > from
+              ? 'raised'
+              : 'lowered';
+      changes.push({
+        actionType: name,
+        from: from === undefined ? null : LEVELS[from],
+        to: to === undefined ? null : LEVELS[to],
+        kind,
+      });
+    }
+    const weakens = changes.some((c) => {
+      const kind = (c as { kind: string }).kind;
+      return kind === 'lowered' || kind === 'removed';
+    });
+    return { changes, weakens };
+  }
+
+  it('equals the reference reading for any two settings (the hand-written examples above anchor it)', () => {
+    fc.assert(
+      fc.property(settingsArb, settingsArb, (before, after) => {
+        expect(compareProtectionSettings(before, after)).toStrictEqual(reference(before, after));
+      }),
+      { seed: SEED, numRuns: 2000 },
+    );
+  });
+
+  it('swapping the two sides swaps added with removed and raised with lowered, same action types', () => {
+    const swap = { added: 'removed', removed: 'added', raised: 'lowered', lowered: 'raised' };
+    fc.assert(
+      fc.property(settingsArb, settingsArb, (before, after) => {
+        const forward = compareProtectionSettings(before, after).changes;
+        const backward = compareProtectionSettings(after, before).changes;
+        expect(backward.map((c) => [c.actionType, c.from, c.to, c.kind])).toEqual(
+          forward.map((c) => [c.actionType, c.to, c.from, swap[c.kind]]),
+        );
+      }),
+      { seed: SEED, numRuns: 1000 },
+    );
+  });
+
+  it('when weakens is false no action type ends up with a lower effective level, for any baseline', () => {
+    // The safety law joining both functions: a change reported as not weakening never lowers
+    // what a caller gets from effectiveProtection.
+    fc.assert(
+      fc.property(settingsArb, settingsArb, (before, after) => {
+        const { weakens } = compareProtectionSettings(before, after);
+        if (weakens) return;
+        for (const actionType of [...types, 'other_type']) {
+          for (const baseline of LEVELS) {
+            const was = effective(actionType, baseline, before).level;
+            const now = effective(actionType, baseline, after).level;
+            expect(pos(now), `${actionType}/${baseline}`).toBeGreaterThanOrEqual(pos(was));
+          }
+        }
+      }),
+      { seed: SEED, numRuns: 1500 },
+    );
+  });
+
+  it('a settings value compared with itself has no changes', () => {
+    fc.assert(
+      fc.property(settingsArb, (settings) => {
+        expect(compareProtectionSettings(settings, settings)).toStrictEqual({
+          changes: [],
+          weakens: false,
+        });
+      }),
+      { seed: SEED, numRuns: 300 },
     );
   });
 });
