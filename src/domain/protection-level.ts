@@ -94,14 +94,13 @@ export function parseProtectionSettings(value: unknown): ParsedProtectionSetting
     return { ok: false, reason: 'too-many-floors', field: 'floors' };
   }
 
-  // Maps keep caller strings such as "constructor" distinct from inherited object members.
-  const levels = new Map(Object.entries(raw));
   const floors: ProtectionFloor[] = [];
   for (const actionType of actions.sort()) {
     if (!/^[a-z][a-z0-9_./-]{0,127}$/.test(actionType)) {
       return { ok: false, reason: 'bad-action-type', field: actionType };
     }
-    const stored = levels.get(actionType);
+    // Never fall back to inherited members if an earlier getter removed a key.
+    const stored = Object.hasOwn(raw, actionType) ? raw[actionType] : undefined;
     const level = LEVELS.find((candidate) => candidate === stored);
     if (level === undefined) {
       return { ok: false, reason: 'unknown-level', field: actionType };

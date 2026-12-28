@@ -44,6 +44,7 @@ EOF
 ## Identify the first invalid field
 
 The parser checks floors even when settings are disabled. Level names are case-sensitive.
+The parser reads only the values it needs to identify the first invalid field.
 
 ```sh
 mise x node@24.24.0 -- node --input-type=module <<'EOF'
@@ -59,6 +60,9 @@ EOF
 ```
 
 ## Apply a floor
+
+`effectiveProtection` and `compareProtectionSettings` throw `TypeError` for any unknown
+floor level, even when settings are disabled or the floor would not apply.
 
 ```sh
 mise x node@24.24.0 -- node --input-type=module <<'EOF'
