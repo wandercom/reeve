@@ -44,7 +44,7 @@
     "@stack/witness": "git+https://github.com/jmcentire/witness.git#v0.1.1",
     "hono": "^4.12.33",
     "pg": "^8.13.0",
-    "pg-boss": "^10.4.2",
+    "pg-boss": "^12.43.0",
     "pino": "^9.5.0",
     "resend": "^6.51.2",
     "stripe": "^17.4.0",
